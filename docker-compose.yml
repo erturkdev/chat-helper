@@ -9,6 +9,39 @@ services:
       - chat-helper-network
     restart: unless-stopped
 
+  db:
+    image: postgres:18.0
+    container_name: chat-helper-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./database/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    networks:
+      - chat-helper-network
+
+  backend:
+    build:
+      context: ./backend
+    container_name: chat-helper-backend
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+      DB_HOST: db
+      LLM_HOST: http://llm:8080
+    networks:
+      - chat-helper-network
+    depends_on:
+      - db
+      - llm
+
 networks:
   chat-helper-network:
     driver: bridge
+
+volumes:
+  pgdata:

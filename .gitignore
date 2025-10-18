@@ -4,6 +4,3 @@
 # Docker
 *.log
 *.pid
-
-
-# ADD AN EXAMPLE .ENV FILE!!!
