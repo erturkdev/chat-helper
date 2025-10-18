@@ -1,0 +1,14 @@
+services:
+  llm:
+    build: 
+      context: ./llm
+      args:
+        MODEL_URL: ${LLM_MODEL_URL}
+    container_name: chat-helper-llm
+    networks:
+      - chat-helper-network
+    restart: unless-stopped
+
+networks:
+  chat-helper-network:
+    driver: bridge
