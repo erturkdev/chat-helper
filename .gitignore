@@ -4,3 +4,5 @@
 # Docker
 *.log
 *.pid
+
+devnotes.txt

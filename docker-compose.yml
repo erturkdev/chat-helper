@@ -10,7 +10,8 @@ services:
     restart: unless-stopped
 
   db:
-    image: postgres:18.0
+    build:
+      context: ./database
     container_name: chat-helper-db
     restart: unless-stopped
     environment:
@@ -33,11 +34,29 @@ services:
       POSTGRES_DB: ${POSTGRES_DB}
       DB_HOST: db
       LLM_HOST: http://llm:8080
+      ZULIP_EMAIL: ${ZULIP_EMAIL}
+      ZULIP_API_KEY: ${ZULIP_API_KEY}
+      ZULIP_SITE: ${ZULIP_SITE}
     networks:
       - chat-helper-network
     depends_on:
       - db
       - llm
+
+  adapters:
+    build:
+      context: ./adapters
+    container_name: chat-helper-adapters
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+      DB_HOST: db
+    networks:
+      - chat-helper-network
+    depends_on:
+      - db
+    restart: unless-stopped
 
 networks:
   chat-helper-network:
