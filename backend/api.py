@@ -23,11 +23,11 @@ JWT_EXPIRATION_HOURS = 24
 
 class RegisterRequest(BaseModel):
     username: str = Field(..., min_length=3, max_length=50)
-    password: str = Field(..., min_length=8, max_length=128)
+    password: str = Field(..., min_length=3, max_length=128)
 
 class LoginRequest(BaseModel):
     username: str = Field(..., min_length=3, max_length=50)
-    password: str = Field(..., min_length=8, max_length=128)
+    password: str = Field(..., min_length=3, max_length=128)
 
 class AuthResponse(BaseModel):
     user_id: int
@@ -84,7 +84,7 @@ def verify_token(token: str) -> Optional[int]:
     try:
         payload = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
         return payload.get("user_id")
-    except:
+    except (jwt.InvalidTokenError, jwt.ExpiredSignatureError, Exception):
         return None
 
 def get_user_id_from_auth_header(authorization: Optional[str] = Header(None)) -> int:
@@ -119,7 +119,10 @@ async def register(request: RegisterRequest):
                 "INSERT INTO users (username, password_hash) VALUES (%s, %s) RETURNING id",
                 (request.username, password_hash)
             )
-            user_id = cur.fetchone()[0]
+            result = cur.fetchone()
+            if not result:
+                raise HTTPException(status_code=500, detail="Failed to create user")
+            user_id = result[0]
             backend.conn.commit()
 
         token = create_token(user_id)
@@ -141,12 +144,12 @@ async def login(request: LoginRequest):
             cur.execute("SELECT id, password_hash FROM users WHERE username = %s", (request.username,))
             row = cur.fetchone()
 
-            if not row:
+            if not row or len(row) < 2:
                 raise HTTPException(status_code=401, detail="Invalid credentials")
 
             user_id, password_hash = row
 
-            if not verify_password(request.password, password_hash):
+            if not password_hash or not verify_password(request.password, password_hash):
                 raise HTTPException(status_code=401, detail="Invalid credentials")
 
         token = create_token(user_id)
@@ -209,14 +212,20 @@ async def create_agent(request: AgentRequest, authorization: Optional[str] = Hea
                 (user_id, request.agent_name, agent_config, "running")
             )
 
-            agent_id = cur.fetchone()[0]
+            result = cur.fetchone()
+            if not result:
+                raise HTTPException(status_code=500, detail="Failed to create agent")
+            agent_id = result[0]
 
             # AUTO-CREATE FRONTEND ADAPTER FOR THIS AGENT
             cur.execute(
                 "INSERT INTO adapters (agent_id, platform, adapter_name, credentials, state) VALUES (%s, %s, %s, %s, %s) RETURNING id",
                 (agent_id, 'frontend', 'Frontend Chat', json.dumps({}), 'running')
             )
-            frontend_adapter_id = cur.fetchone()[0]
+            result = cur.fetchone()
+            if not result:
+                raise HTTPException(status_code=500, detail="Failed to create frontend adapter")
+            frontend_adapter_id = result[0]
 
             backend.conn.commit()
 
@@ -270,6 +279,14 @@ async def start_agent(agent_id: int, authorization: Optional[str] = Header(None)
                 raise HTTPException(status_code=403, detail="Agent does not belong to this user")
 
             cur.execute("UPDATE agents SET state = %s WHERE id = %s", ("running", agent_id))
+
+            # Restart platform adapters (Zulip, etc) - not frontend
+            cur.execute("""
+                UPDATE adapters
+                SET state = %s
+                WHERE agent_id = %s AND platform != 'frontend'
+            """, ("running", agent_id))
+
             backend.conn.commit()
 
         return {"status": "started", "agent_id": agent_id}
@@ -294,11 +311,34 @@ async def stop_agent(agent_id: int, authorization: Optional[str] = Header(None))
                 raise HTTPException(status_code=403, detail="Agent does not belong to this user")
 
             cur.execute("UPDATE agents SET state = %s WHERE id = %s", ("stopped", agent_id))
+
+            # Stop platform adapters (Zulip, etc) - not frontend
+            # Frontend always accepts messages even when agent is stopped
+            cur.execute("""
+                UPDATE adapters
+                SET state = %s
+                WHERE agent_id = %s AND platform != 'frontend'
+            """, ("stopped", agent_id))
+
+            # Mark unprocessed messages as processed (prevents reprocessing on restart)
+            cur.execute("""
+                UPDATE incoming_messages
+                SET processed = TRUE, should_respond = FALSE
+                WHERE agent_id = %s AND processed = FALSE
+            """, (agent_id,))
+
+            # Mark pending outgoing messages as sent (prevents console spam)
+            cur.execute("""
+                UPDATE outgoing_messages
+                SET sent = TRUE
+                WHERE agent_id = %s AND sent = FALSE
+            """, (agent_id,))
+
             backend.conn.commit()
 
-            if agent_id in backend.active_agents:
-                backend.active_agents[agent_id]['task'].cancel()
-                del backend.active_agents[agent_id]
+            # NOTE: Agent task continues running in background
+            # It will process ONLY frontend messages (platform adapters are stopped)
+            # Frontend adapter stays active and responsive
 
         return {"status": "stopped", "agent_id": agent_id}
     except HTTPException:
@@ -331,7 +371,10 @@ async def add_adapter(agent_id: int, request: AdapterRequest, authorization: Opt
                 (agent_id, request.platform, adapter_name, credentials_json, "running")
             )
 
-            adapter_id = cur.fetchone()[0]
+            result = cur.fetchone()
+            if not result:
+                raise HTTPException(status_code=500, detail="Failed to create adapter")
+            adapter_id = result[0]
             backend.conn.commit()
 
         return AdapterResponse(id=adapter_id, platform=request.platform, state="running")
@@ -339,6 +382,42 @@ async def add_adapter(agent_id: int, request: AdapterRequest, authorization: Opt
         raise
     except Exception as e:
         print(f"[Adapter] Add error: {e}")
+        backend.conn.rollback()
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.get("/agents/{agent_id}/adapters")
+async def list_adapters(agent_id: int, authorization: Optional[str] = Header(None)):
+    """List adapters for agent"""
+    backend = app.backend
+    user_id = get_user_id_from_auth_header(authorization)
+
+    try:
+        with backend.conn.cursor() as cur:
+            cur.execute("SELECT user_id FROM agents WHERE id = %s", (agent_id,))
+            row = cur.fetchone()
+            if not row or row[0] != user_id:
+                raise HTTPException(status_code=403, detail="Agent does not belong to this user")
+
+            cur.execute(
+                "SELECT id, platform, state FROM adapters WHERE agent_id = %s ORDER BY created_at ASC",
+                (agent_id,)
+            )
+            adapters = cur.fetchall()
+
+        return {
+            "adapters": [
+                {
+                    "id": row[0],
+                    "platform": row[1],
+                    "state": row[2]
+                }
+                for row in adapters
+            ]
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        print(f"[Adapter] List error: {e}")
         backend.conn.rollback()
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -374,9 +453,9 @@ async def remove_adapter(agent_id: int, adapter_id: int, authorization: Optional
 # ============ Message Endpoints ============
 
 @app.get("/agents/{agent_id}/messages", response_model=dict)
-async def get_messages(agent_id: int, since: Optional[int] = None, limit: int = 50, authorization: Optional[str] = 
+async def get_messages(agent_id: int, since: Optional[str] = None, limit: int = 50, authorization: Optional[str] =
 Header(None)):
-    """Get messages for agent"""
+    """Get messages for agent (timestamp-based filtering - all timestamps from backend)"""
     backend = app.backend
     user_id = get_user_id_from_auth_header(authorization)
 
@@ -388,29 +467,43 @@ Header(None)):
                 raise HTTPException(status_code=403, detail="Agent does not belong to this user")
 
             if since:
+                # 'since' is a backend timestamp string (ISO format)
+                # Filter messages where created_at > since_timestamp
                 cur.execute("""
                     SELECT 'incoming' as type, id, sender, content, created_at
                     FROM incoming_messages
-                    WHERE agent_id = %s AND id > %s
+                    WHERE agent_id = %s AND created_at > %s
                     UNION ALL
                     SELECT 'outgoing' as type, id, 'agent' as sender, content, created_at
                     FROM outgoing_messages
-                    WHERE agent_id = %s AND id > %s
+                    WHERE agent_id = %s AND created_at > %s
                     ORDER BY created_at ASC
                     LIMIT %s
                 """, (agent_id, since, agent_id, since, limit))
             else:
+                # First call - get the LATEST message timestamp for baseline
+                # This is sent back to frontend so it knows not to fetch history
                 cur.execute("""
-                    SELECT 'incoming' as type, id, sender, content, created_at
-                    FROM incoming_messages
-                    WHERE agent_id = %s
+                    SELECT created_at FROM incoming_messages WHERE agent_id = %s
                     UNION ALL
-                    SELECT 'outgoing' as type, id, 'agent' as sender, content, created_at
-                    FROM outgoing_messages
-                    WHERE agent_id = %s
-                    ORDER BY created_at ASC
-                    LIMIT %s
-                """, (agent_id, agent_id, limit))
+                    SELECT created_at FROM outgoing_messages WHERE agent_id = %s
+                    ORDER BY created_at DESC
+                    LIMIT 1
+                """, (agent_id, agent_id))
+
+                latest_row = cur.fetchone()
+                if latest_row:
+                    # Return the latest message timestamp in response so frontend can use it as baseline
+                    latest_timestamp = str(latest_row[0])
+                else:
+                    # No messages yet - use current timestamp as baseline
+                    # This ensures history loaded later won't be fetched
+                    latest_timestamp = datetime.utcnow().isoformat()
+
+                return {
+                    "messages": [],
+                    "latest_timestamp": latest_timestamp
+                }
 
             messages = cur.fetchall()
 
@@ -452,7 +545,7 @@ async def ask_question(agent_id: int, request: MessageRequest, authorization: Op
                 (agent_id,)
             )
             adapter_row = cur.fetchone()
-            if not adapter_row:
+            if not adapter_row or not adapter_row[0]:
                 raise HTTPException(status_code=500, detail="Frontend adapter not found")
 
             adapter_id = adapter_row[0]

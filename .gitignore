@@ -1,8 +1,11 @@
 # Environment files
 .env
 
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+
 # Docker
 *.log
 *.pid
-
-devnotes.txt

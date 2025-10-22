@@ -1,0 +1,125 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Chat Helper - Dashboard</title>
+    <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+    <div class="dashboard-container">
+        <!-- Header -->
+        <header class="header">
+            <h1>Chat Helper</h1>
+            <button id="logoutBtn" class="btn btn-secondary">Logout</button>
+        </header>
+
+        <!-- Main Content -->
+        <main class="main-content">
+            <div class="content-center">
+                <!-- Chat Section (Left) -->
+                <section class="chat-section">
+                    <!-- Quick Q&A Area (Top) -->
+                    <div class="qa-area">
+                        <h3>Ask Question</h3>
+
+                        <!-- Q&A Display -->
+                        <div id="qaDisplay" class="qa-display">
+                            <div class="qa-placeholder">No question asked yet</div>
+                        </div>
+
+                        <!-- Q&A Input -->
+                        <div class="qa-input-area">
+                            <form id="qaForm">
+                                <input
+                                    type="text"
+                                    id="qaInput"
+                                    placeholder="Type your question..."
+                                    required
+                                    maxlength="5000"
+                                >
+                                <div class="qa-button-wrapper">
+                                    <button type="submit" class="btn btn-primary">Send</button>
+                                </div>
+                            </form>
+                        </div>
+                    </div>
+
+                    <!-- Divider -->
+                    <div class="chat-divider"></div>
+
+                    <!-- Chat Flow (Bottom) -->
+                    <div class="chat-history-section">
+                        <h3>Chat Flow</h3>
+                        <!-- Messages Area -->
+                        <div id="messagesContainer" class="messages-container">
+                            <div class="message-loading">Loading messages...</div>
+                        </div>
+                    </div>
+                </section>
+
+                <!-- Agent Section (Right) -->
+                <section class="agent-section">
+                    <div class="agent-card">
+                        <h2>Chat Helper Agent</h2>
+                        <div class="agent-controls">
+                            <button id="startBtn" class="btn btn-success">Start Adapters</button>
+                            <button id="stopBtn" class="btn btn-danger">Stop Adapters</button>
+                        </div>
+
+                        <!-- Adapters Section -->
+                        <div class="adapters-section">
+                            <h3>Adapters</h3>
+                            <div id="adaptersList" class="adapters-list">
+                                <p class="empty-text">No adapters added</p>
+                            </div>
+                            <button id="addAdapterBtn" class="btn btn-secondary btn-full">+ Add Adapter</button>
+                        </div>
+                    </div>
+                </section>
+            </div>
+        </main>
+
+        <!-- Add Adapter Modal -->
+        <div id="adapterModal" class="modal">
+            <div class="modal-content">
+                <div class="modal-header">
+                    <h2>Add Adapter</h2>
+                    <button type="button" class="modal-close" onclick="closeAdapterModal()">&times;</button>
+                </div>
+
+                <div class="modal-body">
+                    <div class="form-group">
+                        <label for="platformSelect">Platform</label>
+                        <select id="platformSelect" required>
+                            <option value="">Select platform...</option>
+                            <option value="zulip">Zulip</option>
+                        </select>
+                    </div>
+
+                    <!-- Zulip Credentials -->
+                    <div id="zulipCredentials" class="platform-credentials" style="display:none;">
+                        <div class="form-group">
+                            <label>Zulip Credentials</label>
+                            <textarea id="zulipCredsInput" placeholder="Paste your Zulip .zuliprc file content here"></textarea>
+                        </div>
+                        <p class="helper-text">Paste the content from your .zuliprc file. Format:
+                            <br>[api]
+                            <br>email=bot@example.zulipchat.com
+                            <br>key=your_api_key
+                            <br>site=https://example.zulipchat.com
+                        </p>
+                    </div>
+                </div>
+
+                <div class="modal-footer">
+                    <button type="button" class="btn btn-secondary" onclick="closeAdapterModal()">Cancel</button>
+                    <button type="button" class="btn btn-primary" onclick="saveAdapter()">Add Adapter</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <script src="app.js"></script>
+</body>
+</html>

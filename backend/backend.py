@@ -7,23 +7,38 @@ import uvicorn
 from agent import Agent
 from api import app as api_app
 
-# Configuration from environment
-DB_HOST = os.getenv("DB_HOST")
+# Configuration from environment with validation
+DB_HOST = "db"  # Internal Docker container address
 DB_NAME = os.getenv("POSTGRES_DB")
 DB_USER = os.getenv("POSTGRES_USER")
 DB_PASS = os.getenv("POSTGRES_PASSWORD")
-AGENT_MANAGER_POLL_INTERVAL = int(os.getenv("AGENT_MANAGER_POLL_INTERVAL"))
+AGENT_MANAGER_POLL_INTERVAL = os.getenv("AGENT_MANAGER_POLL_INTERVAL")
+
+# Validate required environment variables
+_required_vars = {
+    "POSTGRES_DB": DB_NAME,
+    "POSTGRES_USER": DB_USER,
+    "POSTGRES_PASSWORD": DB_PASS,
+    "AGENT_MANAGER_POLL_INTERVAL": AGENT_MANAGER_POLL_INTERVAL,
+}
+_missing = [k for k, v in _required_vars.items() if not v]
+if _missing:
+    raise RuntimeError(f"Missing required environment variables: {', '.join(_missing)}")
+
+# Convert to proper types after validation
+AGENT_MANAGER_POLL_INTERVAL = int(AGENT_MANAGER_POLL_INTERVAL)
 
 class Backend:
     def __init__(self):
         self.conn = None
         self.active_agents = {}
+        self.active_adapters = {}  # Will be populated by adapter_manager
         api_app.backend = self
 
     async def connect_db(self):
         """Connect to database (single connection)"""
         print("[Backend] Waiting for database...")
-        await asyncio.sleep(15)
+        await asyncio.sleep(5)
 
         self.conn = await asyncio.to_thread(
             psycopg.connect,
@@ -50,12 +65,9 @@ class Backend:
                     """)
                     running = {row[0]: row[1] for row in cur.fetchall()}
 
-                # Remove stopped agents
-                for agent_id in list(self.active_agents.keys()):
-                    if agent_id not in running:
-                        print(f"[Backend] Stopping agent {agent_id}")
-                        self.active_agents[agent_id]['task'].cancel()
-                        del self.active_agents[agent_id]
+                # NOTE: Agent tasks are NEVER stopped, only deleted when agent is deleted
+                # Agents keep running regardless of state (running/stopped)
+                # State only affects platform adapters (Zulip), not the agent or frontend
 
                 # Add new agents
                 for agent_id, config in running.items():

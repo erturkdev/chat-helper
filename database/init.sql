@@ -9,10 +9,10 @@ CREATE TABLE IF NOT EXISTS users (
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 
--- Agents belong to Users
+-- Agents belong to Users (one agent per user)
 CREATE TABLE IF NOT EXISTS agents (
     id SERIAL PRIMARY KEY,
-    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    user_id INTEGER NOT NULL UNIQUE REFERENCES users(id) ON DELETE CASCADE,
     agent_name TEXT NOT NULL,
     config JSONB DEFAULT '{}',
     state TEXT DEFAULT 'stopped',

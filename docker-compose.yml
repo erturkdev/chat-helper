@@ -28,8 +28,6 @@ services:
     build:
       context: ./backend
     container_name: chat-helper-backend
-    ports:
-      - "8000:8000"
     environment:
       POSTGRES_USER: ${POSTGRES_USER}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
@@ -45,6 +43,7 @@ services:
     depends_on:
       - db
       - llm
+    restart: unless-stopped
 
   adapters:
     build:
@@ -62,6 +61,19 @@ services:
       - chat-helper-network
     depends_on:
       - db
+    restart: unless-stopped
+
+  frontend:
+    build:
+      context: ./frontend
+    container_name: chat-helper-frontend
+    ports:
+      - "80:80"
+      - "443:443"
+    networks:
+      - chat-helper-network
+    depends_on:
+      - backend
     restart: unless-stopped
 
 networks:
