@@ -1,13 +1,17 @@
 import os
 import asyncio
 import psycopg
-from zulip_adapter import ZulipAdapter
+import traceback
 import json
+from zulip_adapter import ZulipAdapter
 
 DB_HOST = os.getenv("DB_HOST")
 DB_NAME = os.getenv("POSTGRES_DB")
 DB_USER = os.getenv("POSTGRES_USER")
 DB_PASS = os.getenv("POSTGRES_PASSWORD")
+ADAPTER_MANAGER_POLL_INTERVAL = int(os.getenv("ADAPTER_MANAGER_POLL_INTERVAL"))
+LISTENER_POLL_INTERVAL = int(os.getenv("LISTENER_POLL_INTERVAL"))
+SENDER_POLL_INTERVAL = int(os.getenv("SENDER_POLL_INTERVAL"))
 
 # Global state
 active_adapters = {}
@@ -15,36 +19,43 @@ db_conn = None
 
 async def listener_worker():
     """
-    Single worker that polls ALL active adapters concurrently
+    Single worker that polls ALL active Zulip adapters concurrently
     Uses asyncio.gather() to poll multiple Zulip event queues
     """
     print("[Listener Worker] Starting...")
 
     while True:
         try:
-            if not active_adapters:
-                await asyncio.sleep(1)
+            # Filter only Zulip adapters for polling
+            zulip_adapters = {
+                adapter_id: adapter
+                for adapter_id, adapter in active_adapters.items()
+                if isinstance(adapter, ZulipAdapter)
+            }
+
+            if not zulip_adapters:
+                await asyncio.sleep(LISTENER_POLL_INTERVAL)
                 continue
 
-            # Poll all adapters concurrently
+            # Poll all Zulip adapters concurrently
             tasks = [
                 adapter.poll_events(db_conn)
-                for adapter in active_adapters.values()
+                for adapter in zulip_adapters.values()
             ]
 
             results = await asyncio.gather(*tasks, return_exceptions=True)
 
             # Log any errors
-            for adapter_id, result in zip(active_adapters.keys(), results):
+            for adapter_id, result in zip(zulip_adapters.keys(), results):
                 if isinstance(result, Exception):
                     print(f"[Listener Worker] Adapter {adapter_id} error: {result}")
 
-            # Poll every 2 seconds
-            await asyncio.sleep(2)
+            await asyncio.sleep(LISTENER_POLL_INTERVAL)
+
 
         except Exception as e:
             print(f"[Listener Worker] Error: {e}")
-            import traceback
+            db_conn.rollback()
             traceback.print_exc()
             await asyncio.sleep(5)
 
@@ -79,13 +90,18 @@ async def sender_worker():
                         print(f"[Sender Worker] Adapter {adapter_id} not active, skipping message {msg_id}")
                         continue
 
+                    # Skip frontend adapters - they don't send via this worker
+                    if isinstance(adapter, dict) and adapter.get('platform') == 'frontend':
+                        continue
+
                     # Parse metadata
                     if isinstance(metadata, str):
                         metadata = json.loads(metadata)
 
-                    # Create send task
-                    send_tasks.append(adapter.send_message(content, metadata))
-                    message_ids.append((msg_id, adapter_id))
+                    # Create send task (only for real adapters with send_message method)
+                    if hasattr(adapter, 'send_message'):
+                        send_tasks.append(adapter.send_message(content, metadata))
+                        message_ids.append((msg_id, adapter_id))
 
                 # Send all messages concurrently
                 if send_tasks:
@@ -98,89 +114,98 @@ async def sender_worker():
                                 cur.execute("UPDATE outgoing_messages SET sent = TRUE WHERE id = %s", (msg_id,))
                                 print(f"[Sender Worker] → Sent message {msg_id} (adapter {adapter_id})")
                             elif isinstance(result, Exception):
-                                print(f"[Sender Worker] ✗ Failed {msg_id}: {result}")
-                            else:
-                                print(f"[Sender Worker] ✗ Failed {msg_id}: API returned error")
+                                print(f"[Sender Worker] ✗ Failed to send message {msg_id}: {result}")
+                        db_conn.commit()
 
-                    db_conn.commit()
-
-            # Check every 1 seconds for fast response
-            await asyncio.sleep(1)
+            await asyncio.sleep(SENDER_POLL_INTERVAL)
 
         except Exception as e:
             print(f"[Sender Worker] Error: {e}")
-            import traceback
+            db_conn.rollback()
             traceback.print_exc()
-            await asyncio.sleep(1)
+            await asyncio.sleep(5)
 
 async def adapter_manager():
     """
-    Manages adapter lifecycle based on database state
-    Creates/destroys adapters, but workers handle the I/O
+    Monitor adapter lifecycle for ALL platforms
+    - Reads active adapters from database
+    - Starts/stops adapters based on state and platform type
+    - Supports: Zulip, Frontend (API), and future adapters
     """
     print("[Adapter Manager] Starting...")
 
-    # Initial load
-    await update_adapters()
-
     while True:
         try:
-            # Periodically check for adapter changes
-            await update_adapters()
+            # Get all active (running) adapters from database
+            with db_conn.cursor() as cur:
+                cur.execute("""
+                    SELECT id, agent_id, platform, credentials
+                    FROM adapters
+                    WHERE state = 'running'
+                """)
 
-            # Check every 30 seconds
-            await asyncio.sleep(30)
+                running = {
+                    row[0]: (row[1], row[2], json.loads(row[3]) if isinstance(row[3], str) else row[3])
+                    for row in cur.fetchall()
+                }
+
+            # Stop adapters that are no longer running
+            for adapter_id in list(active_adapters.keys()):
+                if adapter_id not in running:
+                    print(f"[Adapter Manager] Stopping adapter {adapter_id}")
+                    del active_adapters[adapter_id]
 
         except Exception as e:
-            print(f"[Adapter Manager] Error: {e}")
-            import traceback
+            print(f"[Adapter Manager] Error updating adapters: {e}")
+            db_conn.rollback()
             traceback.print_exc()
-            await asyncio.sleep(10)
 
-async def update_adapters():
-    """Check database and add/remove adapters"""
-    try:
-        with db_conn.cursor() as cur:
-            cur.execute("""
-                SELECT a.id, a.agent_id, a.platform, a.credentials 
-                FROM adapters a
-                JOIN agents ag ON a.agent_id = ag.id
-                WHERE a.state = 'running' AND ag.state = 'running'
-            """)
-            running = {row[0]: (row[1], row[2], row[3]) for row in cur.fetchall()}
+        try:
+            # Add new adapters based on platform type
+            for adapter_id, (agent_id, platform, creds) in running.items():
+                if adapter_id in active_adapters:
+                    continue
 
-        # Remove stopped adapters
-        for adapter_id in list(active_adapters.keys()):
-            if adapter_id not in running:
-                print(f"[Adapter Manager] Removing adapter {adapter_id}")
-                del active_adapters[adapter_id]
+                print(f"[Adapter Manager] Starting {platform} adapter {adapter_id} for agent {agent_id}")
 
-        # Add new adapters
-        for adapter_id, (agent_id, platform, creds) in running.items():
-            if adapter_id in active_adapters:
-                continue
+                try:
+                    # Handle Frontend adapter (API-based, no polling needed)
+                    if platform == 'frontend':
+                        adapter = {
+                            'id': adapter_id,
+                            'platform': 'frontend',
+                            'agent_id': agent_id,
+                            'type': 'api'
+                        }
+                        active_adapters[adapter_id] = adapter
+                        print(f"[Adapter Manager] ✓ Frontend adapter {adapter_id} registered (API-based, messages via /ask endpoint)")
+                        continue
 
-            if platform != 'zulip':
-                print(f"[Adapter Manager] Unknown platform: {platform}")
-                continue
+                    # Handle Zulip adapter (polling-based)
+                    elif platform == 'zulip':
+                        adapter = ZulipAdapter(adapter_id, agent_id, creds)
+                        await asyncio.to_thread(adapter.connect)
+                        await adapter.fetch_history(db_conn)
+                        active_adapters[adapter_id] = adapter
+                        print(f"[Adapter Manager] ✓ Zulip adapter {adapter_id} ready (polling-based)")
+                        continue
 
-            print(f"[Adapter Manager] Starting Zulip adapter {adapter_id} for agent {agent_id}")
+                    # Unknown platform
+                    else:
+                        print(f"[Adapter Manager] ✗ Unknown platform: {platform}")
+                        continue
 
-            try:
-                adapter = ZulipAdapter(adapter_id, agent_id, creds)
-                await asyncio.to_thread(adapter.connect)
-                await adapter.fetch_history(db_conn)
-                active_adapters[adapter_id] = adapter
-                print(f"[Adapter Manager] ✓ Adapter {adapter_id} ready")
-            except Exception as e:
-                print(f"[Adapter Manager] ✗ Failed to start adapter {adapter_id}: {e}")
-                import traceback
-                traceback.print_exc()
+                except Exception as e:
+                    print(f"[Adapter Manager] ✗ Failed to start {platform} adapter {adapter_id}: {e}")
+                    db_conn.rollback()
+                    traceback.print_exc()
 
-    except Exception as e:
-        print(f"[Adapter Manager] Error updating adapters: {e}")
-        import traceback
-        traceback.print_exc()
+        except Exception as e:
+            print(f"[Adapter Manager] Error updating adapters: {e}")
+            db_conn.rollback()
+            traceback.print_exc()
+
+        await asyncio.sleep(ADAPTER_MANAGER_POLL_INTERVAL)
 
 async def main():
     global db_conn

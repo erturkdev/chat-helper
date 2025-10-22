@@ -2,8 +2,13 @@ import asyncio
 import requests
 import json
 import os
+import traceback
 
-LLM_HOST = os.getenv("LLM_HOST")
+LLM_HOST = "http://llm:8080"
+LLM_TIMEOUT = int(os.getenv("LLM_TIMEOUT"))
+LLM_MAX_TOKENS = int(os.getenv("LLM_MAX_TOKENS"))
+LLM_TEMPERATURE = float(os.getenv("LLM_TEMPERATURE"))
+
 
 class Agent:
     """
@@ -17,7 +22,6 @@ class Agent:
         self.agent_id = agent_id
         self.config = config
         self.db_conn = db_conn
-        self.running = False
 
     def filter_message(self, message: dict) -> bool:
         """
@@ -65,8 +69,6 @@ class Agent:
                 # Filter: Should I respond?
                 should_respond = self.filter_message(message_data)
 
-                print(f"[Agent {self.agent_id}] Message {msg_id}: should_respond={should_respond}")
-
                 # Mark as processed, record decision
                 with self.db_conn.cursor() as cur:
                     cur.execute("""
@@ -82,7 +84,7 @@ class Agent:
 
         except Exception as e:
             print(f"[Agent {self.agent_id}] Error processing messages: {e}")
-            import traceback
+            self.db_conn.rollback()
             traceback.print_exc()
 
     async def generate_response(self, message: dict):
@@ -101,35 +103,34 @@ class Agent:
             if isinstance(metadata, str):
                 metadata = json.loads(metadata)
 
-            # Create outgoing message
+            # Insert outgoing message
             with self.db_conn.cursor() as cur:
                 cur.execute("""
-                    INSERT INTO outgoing_messages 
-                    (agent_id, adapter_id, reply_to_message_id, content, room_id, metadata)
-                    VALUES (%s, %s, %s, %s, %s, %s)
-                    RETURNING id
+                    INSERT INTO outgoing_messages
+                    (adapter_id, agent_id, reply_to_message_id, content, room_id, metadata, sent)
+                    VALUES (%s, %s, %s, %s, %s, %s, FALSE)
                 """, (
-                    self.agent_id,
                     message['adapter_id'],
+                    self.agent_id,
                     message['id'],
                     reply_text.strip(),
                     message['room_id'],
-                    json.dumps(metadata) if isinstance(metadata, dict) else metadata
+                    json.dumps(metadata)
                 ))
-
-                outgoing_id = cur.fetchone()[0]
                 self.db_conn.commit()
 
-            print(f"[Agent {self.agent_id}] Created outgoing message {outgoing_id}")
+            print(f"[Agent {self.agent_id}] ✓ Response queued")
 
         except Exception as e:
             print(f"[Agent {self.agent_id}] Response generation error: {e}")
-            import traceback
+            self.db_conn.rollback()
             traceback.print_exc()
 
     async def call_llm(self, prompt: str) -> dict:
         """Call shared LLM service"""
         try:
+            print(f"[Agent {self.agent_id}] → Calling LLM: {prompt[:50]}...")
+
             response = await asyncio.to_thread(
                 requests.post,
                 f"{LLM_HOST}/v1/chat/completions",
@@ -137,15 +138,15 @@ class Agent:
                     "messages": [
                         {"role": "user", "content": prompt}
                     ],
-                    "max_tokens": 300,
-                    "temperature": 0.7
+                    "max_tokens": LLM_MAX_TOKENS,
+                    "temperature": LLM_TEMPERATURE
                 },
-                timeout=30
+                timeout=LLM_TIMEOUT
             )
 
             result = response.json()
 
-            # Extract response from chat format
+            # Extract response from chat format (OpenAI compatible)
             if 'choices' in result and len(result['choices']) > 0:
                 message = result['choices'][0].get('message', {})
                 content = message.get('content', 'Sorry, I could not generate a response.')
@@ -155,21 +156,18 @@ class Agent:
 
         except Exception as e:
             print(f"[Agent {self.agent_id}] LLM error: {e}")
-            import traceback
             traceback.print_exc()
             return {"choices": [{"text": "Error generating response."}]}
 
     async def run(self):
         """Main loop for this agent"""
-        self.running = True
         print(f"[Agent {self.agent_id}] Started")
 
-        while self.running:
+        while True:
             try:
                 await self.process_messages()
                 await asyncio.sleep(1)
             except Exception as e:
                 print(f"[Agent {self.agent_id}] Loop error: {e}")
-                import traceback
                 traceback.print_exc()
                 await asyncio.sleep(5)
